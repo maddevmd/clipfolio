@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import ImageIO
 
 struct Clip: Codable, Equatable {
     var id = UUID()
@@ -146,6 +147,7 @@ final class GlassPanel: NSPanel {
 final class ClipboardTable: NSTableView {
     var makePayload: ((IndexSet) throws -> [NSPasteboardWriting])?
     var dragError: ((Error) -> Void)?
+    var previewForRow: ((Int) -> NSImage?)?
     var onReturn: (() -> Void)?
     var onEscape: (() -> Void)?
 
@@ -157,37 +159,76 @@ final class ClipboardTable: NSTableView {
 
     override func mouseDown(with event: NSEvent) {
         let row = row(at: convert(event.locationInWindow, from: nil))
-        guard row >= 0, event.clickCount == 1, let window,
-              let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) else {
+        guard row >= 0, event.clickCount == 1, let window else {
             super.mouseDown(with: event)
             return
         }
-        if next.type == .leftMouseUp {
-            NSApp.postEvent(next, atStart: true)
-            super.mouseDown(with: event)
-            return
+        let start = event.locationInWindow
+        var dragEvent: NSEvent?
+        while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+            if next.type == .leftMouseUp {
+                if event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.shift) {
+                    window.makeFirstResponder(self)
+                    if selectedRowIndexes.contains(row) {
+                        deselectRow(row)
+                    } else {
+                        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: true)
+                    }
+                    return
+                }
+                NSApp.postEvent(next, atStart: true)
+                super.mouseDown(with: event)
+                return
+            }
+            if hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y) >= 6 {
+                dragEvent = next
+                break
+            }
         }
+        guard let dragEvent else { return }
         if !selectedRowIndexes.contains(row) {
             selectRowIndexes(IndexSet(integer: row),
                              byExtendingSelection: event.modifierFlags.contains(.command))
         }
         do {
-            let frame = rect(ofRow: row).insetBy(dx: 10, dy: 3)
             let writers = try makePayload?(selectedRowIndexes) ?? []
             guard !writers.isEmpty else { return }
+            let point = convert(dragEvent.locationInWindow, from: nil)
+            let preview = dragPreview(at: row, count: selectedRowIndexes.count)
+            let frame = NSRect(x: point.x - 12, y: point.y - 12,
+                               width: preview.size.width, height: preview.size.height)
             let items = writers.enumerated().map { index, writer in
                 let item = NSDraggingItem(pasteboardWriter: writer)
-                let offset = CGFloat(min(index, 6)) * 4
-                let icon = NSImage(systemSymbolName: writer is NSString ? "text.alignleft" : "doc",
-                                   accessibilityDescription: nil)
-                let origin = NSPoint(x: frame.minX + offset, y: frame.minY + offset)
-                item.setDraggingFrame(NSRect(origin: origin, size: NSSize(width: 32, height: 32)),
-                                      contents: icon)
+                item.setDraggingFrame(frame, contents: index == 0 ? preview : nil)
                 return item
             }
-            beginDraggingSession(with: items, event: next, source: self)
+            beginDraggingSession(with: items, event: dragEvent, source: self)
+
         } catch {
             dragError?(error)
+        }
+    }
+
+    private func dragPreview(at row: Int, count: Int) -> NSImage {
+        if count == 1, let image = previewForRow?(row) {
+            let ratio = min(96 / image.size.width, 64 / image.size.height, 1)
+            let size = NSSize(width: image.size.width * ratio, height: image.size.height * ratio)
+            return NSImage(size: size, flipped: false) { rect in
+                image.draw(in: rect)
+                return true
+            }
+        }
+        let label = count > 1 ? "Записей: \(count)" : "1 запись"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let size = NSSize(width: label.size(withAttributes: attributes).width + 24, height: 28)
+        return NSImage(size: size, flipped: false) { rect in
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
+            label.draw(at: NSPoint(x: 12, y: 6), withAttributes: attributes)
+            return true
         }
     }
 
@@ -197,11 +238,101 @@ final class ClipboardTable: NSTableView {
     override func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
 }
 
+struct Shortcut: Equatable {
+    let code: UInt32
+    let modifiers: UInt32
+    let key: String
+
+    static let initial = Shortcut(code: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | optionKey), key: "V")
+
+    static func saved(in defaults: UserDefaults) -> Self {
+        guard let record = defaults.dictionary(forKey: "shortcut"),
+              let code = record["code"] as? UInt32, let modifiers = record["modifiers"] as? UInt32,
+              let key = record["key"] as? String else { return .initial }
+        return Shortcut(code: code, modifiers: modifiers, key: key)
+    }
+
+    func save(to defaults: UserDefaults) {
+        defaults.set(["code": Int(code), "modifiers": Int(modifiers), "key": key], forKey: "shortcut")
+    }
+
+    init(code: UInt32, modifiers: UInt32, key: String) {
+        self.code = code
+        self.modifiers = modifiers
+        self.key = key
+    }
+
+    init?(event: NSEvent) {
+        let flags = event.modifierFlags
+        guard flags.contains(.control) || flags.contains(.command) else { return nil }
+        var modifiers: UInt32 = 0
+        for (flag, carbon) in [(NSEvent.ModifierFlags.control, controlKey), (.option, optionKey),
+                               (.shift, shiftKey), (.command, cmdKey)] where flags.contains(flag) {
+            modifiers |= UInt32(carbon)
+        }
+        let special = [49: "Пробел", 36: "↩", 48: "⇥", 51: "⌫", 123: "←", 124: "→",
+                       125: "↓", 126: "↑", 122: "F1", 120: "F2", 99: "F3", 118: "F4",
+                       96: "F5", 97: "F6", 98: "F7", 100: "F8", 101: "F9", 109: "F10",
+                       103: "F11", 111: "F12"]
+        let letter = event.charactersIgnoringModifiers?.uppercased() ?? ""
+        guard let title = special[Int(event.keyCode)] ?? (letter.unicodeScalars.allSatisfy {
+            !CharacterSet.controlCharacters.contains($0) && $0.value < 0xF700
+        } && !letter.isEmpty ? letter : nil) else { return nil }
+        self.init(code: UInt32(event.keyCode), modifiers: modifiers, key: title)
+    }
+
+    var description: String {
+        [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")]
+            .compactMap { modifiers & UInt32($0.0) != 0 ? $0.1 : nil }.joined() + key
+    }
+}
+
+final class ShortcutRecorder: NSButton {
+    var record: ((NSEvent) -> Void)?
+    var isRecording = false
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if isRecording { record?(event) }
+        else { super.keyDown(with: event) }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard isRecording, window?.firstResponder === self else { return false }
+        record?(event)
+        return true
+    }
+}
+
+enum ScreenshotPreview {
+    static let size = NSSize(width: 108, height: 60)
+
+    static func image(from data: Data) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 216,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let history = History()
     private let table = ClipboardTable()
     private let search = NSSearchField()
-    private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let settings = NSStackView()
+    private let recorder = ShortcutRecorder()
+    private let feedback = NSTextField(labelWithString: "")
+    private let thumbnails = NSCache<NSUUID, NSImage>()
+    private var outsideMonitor: Any?
+    private var statusItem: NSStatusItem?
+    private var shortcut = Shortcut.saved(in: .standard)
+    private var hotKeySequence: UInt32 = 0
     private let panel = GlassPanel(contentRect: NSRect(x: 0, y: 0, width: 490, height: 440),
                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private let hint = NSTextField(labelWithString: "⌘ + щелчок — выбрать несколько")
@@ -211,19 +342,12 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     private var handler: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: ["showMenuBarIcon": true])
         createPanel()
+        thumbnails.countLimit = 100
         DragPayload.removeExpiredFiles()
-        let menu = NSMenu()
-        for (title, action) in [("Открыть историю", #selector(toggle)),
-                                ("Очистить историю", #selector(clear)),
-                                ("Выйти", #selector(quit))] {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-        }
-        status.menu = menu
-        status.button?.image = NSImage(systemSymbolName: "clipboard", accessibilityDescription: "История буфера")
         startHotKey()
+        updateStatusItem()
         timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             guard let self, self.history.record(), self.panel.isVisible else { return }
             self.reload()
@@ -245,15 +369,119 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             Unmanaged<App>.fromOpaque(context).takeUnretainedValue().toggle()
             return noErr
         }, 1, &type, context, &handler)
-        let result = installed == noErr ? RegisterEventHotKey(UInt32(kVK_ANSI_V),
-            UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x4C434C50, id: 1),
-            GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &hotKey) : installed
-        if result == noErr {
-            status.button?.toolTip = "История буфера (⌃⌥V)"
-        } else {
-            status.button?.toolTip = "История буфера · ⌃⌥V занято"
+        let result = installed == noErr ? register(shortcut) : installed
+        if result != noErr {
+            feedback.stringValue = "Сочетание занято или недоступно"
             NSLog("Global clipboard shortcut registration returned %d", result)
         }
+        recorder.title = shortcut.description
+    }
+
+    private func register(_ shortcut: Shortcut) -> OSStatus {
+        var candidate: EventHotKeyRef?
+        hotKeySequence &+= 1
+        let result = RegisterEventHotKey(shortcut.code, shortcut.modifiers,
+            EventHotKeyID(signature: 0x4C434C50, id: hotKeySequence), GetApplicationEventTarget(),
+            UInt32(kEventHotKeyExclusive), &candidate)
+        if result == noErr {
+            if let hotKey { UnregisterEventHotKey(hotKey) }
+            hotKey = candidate
+        }
+        return result
+    }
+
+    @objc private func beginRecording() {
+        recorder.isRecording = true
+        recorder.title = "Нажми сочетание"
+        feedback.stringValue = "Esc — отмена"
+        panel.makeFirstResponder(recorder)
+    }
+
+    private func finishRecording() {
+        recorder.isRecording = false
+        recorder.title = shortcut.description
+        feedback.stringValue = ""
+    }
+
+    private func recordShortcut(_ event: NSEvent) {
+        if event.keyCode == 53 {
+            finishRecording()
+            return
+        }
+        guard let candidate = Shortcut(event: event) else {
+            feedback.stringValue = "Добавь ⌃ Control или ⌘ Command"
+            return
+        }
+        let sameKeys = candidate.code == shortcut.code && candidate.modifiers == shortcut.modifiers
+        guard (sameKeys && hotKey != nil) || register(candidate) == noErr else {
+            feedback.stringValue = "Занято. Попробуй другое сочетание"
+            return
+        }
+        shortcut = candidate
+        shortcut.save(to: .standard)
+        finishRecording()
+    }
+
+    private func headerButton(symbol: String, title: String, action: Selector) -> NSButton {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) ?? NSImage()
+        let button = NSButton(image: image, target: self, action: action)
+        button.bezelStyle = .accessoryBarAction
+        button.toolTip = title
+        button.setAccessibilityLabel(title)
+        return button
+    }
+
+    private func commandsMenu(showOpen: Bool) -> NSMenu {
+        let menu = NSMenu()
+        let visible = UserDefaults.standard.bool(forKey: "showMenuBarIcon")
+        var commands: [(String, Selector)] = [
+            ("Сочетание клавиш…", #selector(showSettings)),
+            (visible ? "Скрыть значок в строке меню" : "Показывать значок в строке меню", #selector(toggleStatusItem)),
+            ("Очистить историю", #selector(clear)),
+            ("Выйти из ClipFolio", #selector(quit))
+        ]
+        if showOpen { commands.insert(("Открыть историю", #selector(openHistory)), at: 0) }
+        for (title, action) in commands {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func updateStatusItem() {
+        if UserDefaults.standard.bool(forKey: "showMenuBarIcon") {
+            if statusItem == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+                item.button?.image = NSImage(systemSymbolName: "clipboard", accessibilityDescription: "ClipFolio")
+                item.menu = commandsMenu(showOpen: true)
+                statusItem = item
+            }
+        } else if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+            self.statusItem = nil
+        }
+    }
+
+    @objc private func toggleStatusItem() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: "showMenuBarIcon"), forKey: "showMenuBarIcon")
+        updateStatusItem()
+    }
+
+    @objc private func showMenu(_ sender: NSButton) {
+        commandsMenu(showOpen: false)
+            .popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
+    }
+
+    @objc private func openHistory() {
+        if !panel.isVisible { toggle() }
+    }
+
+    @objc private func showSettings() {
+        openHistory()
+        settings.isHidden.toggle()
+        if settings.isHidden { finishRecording() }
     }
 
     private func createPanel() {
@@ -294,7 +522,8 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         table.target = self
         table.doubleAction = #selector(copySelection)
         table.onReturn = { [weak self] in self?.copySelection() }
-        table.onEscape = { [weak self] in self?.panel.orderOut(nil) }
+        table.onEscape = { [weak self] in self?.closePanel() }
+        table.previewForRow = { [weak self] row in self?.thumbnail(for: row) }
         table.makePayload = { [weak self] indexes in
             guard let self else { return [] }
             return try DragPayload.make(from: indexes.compactMap { self.rows.indices.contains($0) ? self.rows[$0] : nil },
@@ -309,7 +538,29 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         scroll.autohidesScrollers = true
         hint.textColor = .secondaryLabelColor
         hint.font = .systemFont(ofSize: 11)
-        let stack = NSStackView(views: [search, scroll, hint])
+        let header = NSStackView(views: [
+            search,
+            headerButton(symbol: "gearshape", title: "Настройки", action: #selector(showMenu(_:))),
+            headerButton(symbol: "xmark", title: "Закрыть", action: #selector(closePanel))
+        ])
+        header.spacing = 6
+        search.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        recorder.target = self
+        recorder.action = #selector(beginRecording)
+        recorder.bezelStyle = .rounded
+        recorder.setAccessibilityLabel("Изменить сочетание клавиш")
+        recorder.record = { [weak self] in self?.recordShortcut($0) }
+        feedback.textColor = .secondaryLabelColor
+        feedback.font = .systemFont(ofSize: 11)
+        feedback.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        settings.orientation = .horizontal
+        settings.spacing = 8
+        settings.addArrangedSubview(NSTextField(labelWithString: "Открыть историю"))
+        settings.addArrangedSubview(recorder)
+        settings.addArrangedSubview(feedback)
+        settings.isHidden = true
+
+        let stack = NSStackView(views: [header, settings, scroll, hint])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -320,13 +571,14 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             stack.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -16),
             stack.topAnchor.constraint(equalTo: body.topAnchor, constant: 16),
             stack.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -14),
-            search.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            header.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            settings.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
             scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
 
     @objc func toggle() {
-        if panel.isVisible { panel.orderOut(nil); return }
+        if panel.isVisible { closePanel(); return }
         _ = history.record()
         search.stringValue = ""
         reload()
@@ -337,6 +589,19 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(search)
+        outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self] _ in self?.closePanel()
+        }
+    }
+
+    @objc private func closePanel() {
+        if let outsideMonitor {
+            NSEvent.removeMonitor(outsideMonitor)
+            self.outsideMonitor = nil
+        }
+        if recorder.isRecording { finishRecording() }
+        settings.isHidden = true
+        panel.orderOut(nil)
     }
 
     private func reload() {
@@ -364,7 +629,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             copySelection()
             return true
         case #selector(NSResponder.cancelOperation(_:)):
-            panel.orderOut(nil)
+            closePanel()
             return true
         default:
             return false
@@ -373,20 +638,37 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        rows[row].image == nil ? 42 : ScreenshotPreview.size.height + 8
+    }
+
+    private func thumbnail(for row: Int) -> NSImage? {
+        let clip = rows[row]
+        guard let data = clip.image else { return nil }
+        let id = clip.id as NSUUID
+        if let image = thumbnails.object(forKey: id) { return image }
+        guard let image = ScreenshotPreview.image(from: data) else { return nil }
+        thumbnails.setObject(image, forKey: id)
+        return image
+    }
+
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         let clip = rows[row]
-        let image = clip.image.flatMap { NSImage(data: $0) }
+        let image = thumbnail(for: row)
             ?? NSImage(systemSymbolName: clip.files.isEmpty ? "text.alignleft" : "doc", accessibilityDescription: nil)
         let icon = NSImageView(image: image ?? NSImage())
         icon.imageScaling = .scaleProportionallyDown
+        icon.imageAlignment = .alignLeft
+        let size = clip.image == nil ? NSSize(width: 34, height: 32) : ScreenshotPreview.size
         let title = NSTextField(labelWithString: String(clip.title.prefix(350)))
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let cell = NSStackView(views: [icon, title])
-        cell.spacing = 8
-        cell.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-        NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: 34),
-                                     icon.heightAnchor.constraint(equalToConstant: 32)])
+        cell.spacing = 10
+        cell.alignment = .centerY
+        cell.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: size.width),
+                                     icon.heightAnchor.constraint(equalToConstant: size.height)])
         return cell
     }
 
@@ -394,11 +676,12 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         let index = table.selectedRow >= 0 ? table.selectedRow : 0
         guard rows.indices.contains(index) else { return }
         history.copy(rows[index])
-        panel.orderOut(nil)
+        closePanel()
     }
 
     @objc private func clear() {
         history.clear()
+        thumbnails.removeAllObjects()
         try? FileManager.default.removeItem(at: DragPayload.staging)
         reload()
     }
@@ -409,7 +692,20 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
 if CommandLine.arguments.contains("--test-payload") {
     let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let photo = Data([137, 80, 78, 71])
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 360,
+                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    memset(bitmap.bitmapData, 0, bitmap.bytesPerPlane)
+    let photo = bitmap.representation(using: .png, properties: [:])!
+    let thumbnail = ScreenshotPreview.image(from: photo)!
+    precondition(thumbnail.size.width == 216 && abs(thumbnail.size.height - 121.5) <= 1)
+
+    let domain = "ClipFolioTests-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let testShortcut = Shortcut(code: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | shiftKey), key: "C")
+    testShortcut.save(to: defaults)
+    precondition(Shortcut.saved(in: defaults) == testShortcut && testShortcut.description == "⌃⇧C")
     let output = try DragPayload.make(from: [Clip(text: "Первый"), Clip(image: photo),
                                             Clip(text: "Второй"), Clip(image: photo),
                                             Clip(files: [URL(fileURLWithPath: "/sample.txt")])],
@@ -419,7 +715,7 @@ if CommandLine.arguments.contains("--test-payload") {
     precondition(images.count == 2 && Set(images).count == 2)
     for url in images { let bytes = try Data(contentsOf: url); precondition(bytes == photo) }
     precondition(output.last as? URL == URL(fileURLWithPath: "/sample.txt"))
-    print("Multiple image and text drag payload verified")
+    print("Preview size, shortcut persistence and multi-item drag payload verified")
 } else {
     let app = NSApplication.shared
     let delegate = App()
