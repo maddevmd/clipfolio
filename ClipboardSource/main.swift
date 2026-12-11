@@ -1,12 +1,14 @@
 import AppKit
 import Carbon
 import ImageIO
+import UniformTypeIdentifiers
 
 struct Clip: Codable, Equatable {
     var id = UUID()
     var text: String?
     var image: Data?
     var files: [URL] = []
+    var filePreview: Data?
 
     var title: String {
         if image != nil { return "Изображение" }
@@ -20,12 +22,15 @@ struct Clip: Codable, Equatable {
 }
 
 final class History {
-    let directory = URL.applicationSupportDirectory.appending(path: "LocalClipboard")
+    let directory: URL
     var clips: [Clip] = []
     private var change = -1
-    private let board = NSPasteboard.general
+    private let board: NSPasteboard
 
-    init() {
+    init(board: NSPasteboard = .general,
+         directory: URL = URL.applicationSupportDirectory.appending(path: "LocalClipboard")) {
+        self.board = board
+        self.directory = directory
         let store = directory.appending(path: "History.plist")
         if let data = try? Data(contentsOf: store),
            let saved = try? PropertyListDecoder().decode([Clip].self, from: data) {
@@ -45,16 +50,13 @@ final class History {
 
         let urls = (board.readObjects(forClasses: [NSURL.self],
                                       options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-        let clip: Clip
+        var clip: Clip
         if !urls.isEmpty {
-            clip = Clip(files: urls)
-        } else if let png = board.data(forType: .png), png.count <= 30_000_000 {
-            clip = Clip(image: png)
-        } else if let tiff = board.data(forType: .tiff), tiff.count <= 50_000_000,
-                  let bitmap = NSBitmapImageRep(data: tiff),
-                  let png = bitmap.representation(using: .png, properties: [:]),
-                  png.count <= 30_000_000 {
-            clip = Clip(image: png)
+            let preview = ScreenshotPreview.fileThumbnail(in: urls)
+                ?? ScreenshotPreview.read(from: board).flatMap(ScreenshotPreview.thumbnailData)
+            clip = Clip(files: urls, filePreview: preview)
+        } else if let image = ScreenshotPreview.read(from: board) {
+            clip = Clip(image: image)
         } else if let value = board.string(forType: .string), !value.isEmpty,
                   value.utf8.count <= 5_000_000 {
             clip = Clip(text: value)
@@ -64,12 +66,17 @@ final class History {
         }
         guard board.changeCount == count else { return false }
         change = count
-        guard clips.first?.sameContent(as: clip) != true else { return false }
-        clips.removeAll { $0.sameContent(as: clip) }
+        if let match = clips.firstIndex(where: { $0.sameContent(as: clip) }) {
+            let previous = clips[match]
+            if match == 0 && (previous.filePreview != nil || clip.filePreview == nil) { return false }
+            clip.id = previous.id
+            clip.filePreview = clip.filePreview ?? previous.filePreview
+            clips.remove(at: match)
+        }
         clips.insert(clip, at: 0)
         var budget = 120_000_000
         clips = Array(clips.prefix(200).prefix { item in
-            budget -= (item.image?.count ?? 0) + (item.text?.utf8.count ?? 0)
+            budget -= (item.image?.count ?? 0) + (item.filePreview?.count ?? 0) + (item.text?.utf8.count ?? 0)
             return budget >= 0
         })
         save()
@@ -306,18 +313,75 @@ final class ShortcutRecorder: NSButton {
 }
 
 enum ScreenshotPreview {
-    static let size = NSSize(width: 108, height: 60)
+    static let size = NSSize(width: 144, height: 82)
+    private static let thumbnailPixels = Int(size.width) * 2
 
-    static func image(from data: Data) -> NSImage? {
+    static func read(from board: NSPasteboard) -> Data? {
+        let types = board.types ?? []
+        let imageTypes = types.filter {
+            $0 != .png && $0 != .tiff && UTType($0.rawValue)?.conforms(to: .image) == true
+        }
+        for type in [.png, .tiff] + imageTypes where types.contains(type) {
+            guard let data = board.data(forType: type), data.count <= 50_000_000,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil) else { continue }
+            if CGImageSourceGetType(source) as String? == UTType.png.identifier, data.count <= 30_000_000 {
+                return data
+            }
+            guard let image = makeThumbnail(source, maxPixels: 4096),
+                  let png = pngData(image), png.count <= 30_000_000 else { continue }
+            return png
+        }
+        return nil
+    }
+
+    static func thumbnailData(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumb = makeThumbnail(source, maxPixels: thumbnailPixels) else { return nil }
+        return pngData(thumb)
+    }
+
+    static func fileThumbnail(in urls: [URL]) -> Data? {
+        for url in urls where url.isFileURL && UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let thumb = makeThumbnail(source, maxPixels: thumbnailPixels),
+                  let data = pngData(thumb) else { continue }
+            return data
+        }
+        return nil
+    }
+
+    static func image(for clip: Clip) -> NSImage? {
+        if let raw = clip.image,
+           let source = CGImageSourceCreateWithData(raw as CFData, nil),
+           let thumb = makeThumbnail(source, maxPixels: thumbnailPixels) {
+            return NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
+        }
+        if let data = clip.filePreview ?? fileThumbnail(in: clip.files) {
+            return NSImage(data: data)
+        }
+        return nil
+    }
+
+    private static func makeThumbnail(_ source: CGImageSource, maxPixels: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 216,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
+        return CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source),
+                                                   options as CFDictionary)
+    }
+
+    private static func pngData(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? (data as Data) : nil
     }
 }
 
@@ -325,6 +389,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     private let history = History()
     private let table = ClipboardTable()
     private let search = NSSearchField()
+    private let headerControlSize: CGFloat = 36
     private let settings = NSStackView()
     private let recorder = ShortcutRecorder()
     private let feedback = NSTextField(labelWithString: "")
@@ -423,9 +488,15 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     }
 
     private func headerButton(symbol: String, title: String, action: Selector) -> NSButton {
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) ?? NSImage()
+        let base = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        let image = base?.withSymbolConfiguration(.init(pointSize: 15, weight: .medium)) ?? NSImage()
         let button = NSButton(image: image, target: self, action: action)
-        button.bezelStyle = .accessoryBarAction
+        button.bezelStyle = .rounded
+        button.controlSize = .large
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: headerControlSize),
+            button.heightAnchor.constraint(equalToConstant: headerControlSize)
+        ])
         button.toolTip = title
         button.setAccessibilityLabel(title)
         return button
@@ -543,7 +614,9 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             headerButton(symbol: "gearshape", title: "Настройки", action: #selector(showMenu(_:))),
             headerButton(symbol: "xmark", title: "Закрыть", action: #selector(closePanel))
         ])
-        header.spacing = 6
+        header.spacing = 8
+        header.alignment = .centerY
+        search.heightAnchor.constraint(equalToConstant: headerControlSize).isActive = true
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
         recorder.target = self
         recorder.action = #selector(beginRecording)
@@ -639,27 +712,26 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        rows[row].image == nil ? 42 : ScreenshotPreview.size.height + 8
+        thumbnail(for: row) == nil ? 42 : ScreenshotPreview.size.height + 8
     }
 
     private func thumbnail(for row: Int) -> NSImage? {
         let clip = rows[row]
-        guard let data = clip.image else { return nil }
         let id = clip.id as NSUUID
         if let image = thumbnails.object(forKey: id) { return image }
-        guard let image = ScreenshotPreview.image(from: data) else { return nil }
+        guard let image = ScreenshotPreview.image(for: clip) else { return nil }
         thumbnails.setObject(image, forKey: id)
         return image
     }
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         let clip = rows[row]
-        let image = thumbnail(for: row)
-            ?? NSImage(systemSymbolName: clip.files.isEmpty ? "text.alignleft" : "doc", accessibilityDescription: nil)
+        let preview = thumbnail(for: row)
+        let image = preview ?? NSImage(systemSymbolName: clip.files.isEmpty ? "text.alignleft" : "doc", accessibilityDescription: nil)
         let icon = NSImageView(image: image ?? NSImage())
         icon.imageScaling = .scaleProportionallyDown
         icon.imageAlignment = .alignLeft
-        let size = clip.image == nil ? NSSize(width: 34, height: 32) : ScreenshotPreview.size
+        let size = preview == nil ? NSSize(width: 34, height: 32) : ScreenshotPreview.size
         let title = NSTextField(labelWithString: String(clip.title.prefix(350)))
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -695,10 +767,28 @@ if CommandLine.arguments.contains("--test-payload") {
     let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 360,
                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-    memset(bitmap.bitmapData, 0, bitmap.bytesPerPlane)
+    memset(bitmap.bitmapData, 255, bitmap.bytesPerPlane)
     let photo = bitmap.representation(using: .png, properties: [:])!
-    let thumbnail = ScreenshotPreview.image(from: photo)!
-    precondition(thumbnail.size.width == 216 && abs(thumbnail.size.height - 121.5) <= 1)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let history = History(board: board, directory: directory.appending(path: "History"))
+    for (type, representation) in [(NSPasteboard.PasteboardType.png, NSBitmapImageRep.FileType.png),
+                                   (.tiff, .tiff), (.init(UTType.jpeg.identifier), .jpeg)] {
+        board.clearContents()
+        board.setData(bitmap.representation(using: representation, properties: [:])!, forType: type)
+        precondition(history.record() || history.clips.first?.image == photo)
+        let thumb = ScreenshotPreview.image(for: history.clips[0])!
+        precondition(thumb.size.width == 288 && abs(thumb.size.height - 162) <= 1)
+    }
+    let screenshotFile = directory.appending(path: "Screenshot.png")
+    try photo.write(to: screenshotFile)
+    board.clearContents()
+    precondition(board.writeObjects([screenshotFile as NSURL]) && history.record())
+    let savedFile = History(board: board, directory: history.directory).clips[0]
+    precondition(savedFile.files.first?.standardizedFileURL == screenshotFile.standardizedFileURL)
+    try FileManager.default.removeItem(at: screenshotFile)
+    let fileThumbnail = ScreenshotPreview.image(for: savedFile)!
+    precondition(fileThumbnail.size.width == 288 && abs(fileThumbnail.size.height - 162) <= 1)
 
     let domain = "ClipFolioTests-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: domain)!
@@ -715,7 +805,7 @@ if CommandLine.arguments.contains("--test-payload") {
     precondition(images.count == 2 && Set(images).count == 2)
     for url in images { let bytes = try Data(contentsOf: url); precondition(bytes == photo) }
     precondition(output.last as? URL == URL(fileURLWithPath: "/sample.txt"))
-    print("Preview size, shortcut persistence and multi-item drag payload verified")
+    print("PNG, TIFF, JPEG and copied screenshot file previews, shortcut persistence and group drag verified")
 } else {
     let app = NSApplication.shared
     let delegate = App()
